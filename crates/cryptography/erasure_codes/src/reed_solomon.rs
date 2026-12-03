@@ -328,7 +328,8 @@ impl ReedSolomon {
     /// 3. Divides in the coset domain to isolate `D(X)`, the original polynomial.
     /// 4. Returns the truncated degree-`poly_len` coefficients.
     ///
-    /// Returns an error if the recovered polynomial exceeds the expected degree.
+    /// If the received evaluations are not a codeword, the coefficients past `poly_len`
+    /// are dropped, as in the spec's `recover_polynomialcoeff`.
     fn recover_polynomial_coefficient_erasure_pattern(
         &self,
         e_eval: Vec<Scalar>,
@@ -366,20 +367,11 @@ impl ReedSolomon {
             .evaluation_domain
             .coset_ifft_scalars(d_eval, &self.fft_coset_gen);
 
-        // Check that the polynomial being returned has the correct degree
+        // Return the truncated polynomial, as the spec does.
         //
-        // The first poly_len terms should describe the polynomial and the
-        // higher terms should have zero coefficients.
-        for coefficient in d_coeffs.iter().skip(self.poly_len) {
-            if *coefficient != Scalar::ZERO {
-                return Err(RSError::PolynomialHasInvalidLength {
-                    num_coefficients: d_coeffs.len(),
-                    expected_num_coefficients: self.poly_len,
-                });
-            }
-        }
-
-        // Return the truncated polynomial
+        // When the received evaluations are a codeword, the higher terms are zero.
+        // When they are not, the spec drops the higher terms all the same and
+        // returns the first `poly_len` coefficients, so we do not reject the input.
         Ok(d_coeffs[..self.poly_len].to_vec().into())
     }
 }
@@ -428,6 +420,32 @@ mod tests {
 
         assert_eq!(got_poly_coeff.len(), poly_coeff.len());
         assert_eq!(got_poly_coeff, poly_coeff);
+    }
+
+    #[test]
+    fn recovery_truncates_evaluations_that_are_not_a_codeword() {
+        const POLY_LEN: usize = 16;
+        const EXPANSION_FACTOR: usize = 2;
+        const BLOCK_SIZE: usize = 1;
+
+        let rs = ReedSolomon::new(POLY_LEN, EXPANSION_FACTOR, BLOCK_SIZE);
+        let poly_coeff = PolyCoeff((0..16).map(|i| -Scalar::from(i)).collect());
+
+        let mut codewords = rs.encode(poly_coeff).expect("polynomial encode failed");
+        // Change one evaluation, so that the evaluations are no longer a codeword.
+        codewords[3] += Scalar::ONE;
+
+        // With no erasures, the spec interpolates all the evaluations and keeps
+        // the first `POLY_LEN` coefficients.
+        let interpolated = rs.evaluation_domain.ifft_scalars(codewords.clone());
+        assert!(interpolated[POLY_LEN..].iter().any(|c| *c != Scalar::ZERO));
+        let expected = PolyCoeff(interpolated[..POLY_LEN].to_vec());
+
+        let got_poly_coeff = rs
+            .recover_polynomial_coefficient(codewords, BlockErasureIndices::default())
+            .expect("polynomial recovery failed");
+
+        assert_eq!(got_poly_coeff, expected);
     }
 
     #[test]
